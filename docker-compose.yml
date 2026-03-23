@@ -1,0 +1,116 @@
+# Todos os serviços se comunicam pela rede interna 'iot-net'
+# Isso isola o ambiente e permite usar os nomes dos serviços como hostnames
+
+services:
+
+  # Banco de dados PostgreSQL
+  postgres:
+    image: postgres:16-alpine
+    container_name: telemetria_postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: telemetria_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - iot-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"   # banco pode usar até 1 núcleo — costuma ser o gargalo
+          memory: 512M
+
+  # Broker de mensagens RabbitMQ com painel de administração
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: telemetria_rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: admin
+      RABBITMQ_DEFAULT_PASS: admin
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    networks:
+      - iot-net
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  # Backend HTTP em Go — recebe a telemetria e publica na fila
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: telemetria_api
+    environment:
+      API_PORT: "8080"
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      RABBITMQ_USER: admin
+      RABBITMQ_PASSWORD: admin
+    ports:
+      - "8080:8080"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - iot-net
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"   # limitar garante reprodutibilidade do teste de carga
+          memory: 256M
+
+  # Worker em Go — consome da fila e persiste no banco
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: telemetria_worker
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      RABBITMQ_USER: admin
+      RABBITMQ_PASSWORD: admin
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: telemetria_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - iot-net
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+networks:
+  iot-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
