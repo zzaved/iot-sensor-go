@@ -1,124 +1,60 @@
-# Ponderada Semana 07 — Módulo 09
+# Ponderada S07 — Sistema de Telemetria Industrial em Go
 
-Sistema de recebimento de telemetria de sensores industriais desenvolvido em Go, com arquitetura desacoplada usando RabbitMQ como broker de mensagens e PostgreSQL para persistência.
+Essa ponderada foi sobre construir um backend que recebe dados de sensores industriais e processa tudo de forma assíncrona. O enunciado pedia Go, RabbitMQ, PostgreSQL e Docker.
 
-## Contexto
+> Para entender os resultados do teste de carga, a análise completa e as métricas coletadas, acesse o [relatório final](./relatorio-final.md).
 
-Dispositivos embarcados distribuídos em ambientes industriais enviam leituras periódicas de sensores (temperatura, umidade, presença, vibração, luminosidade, nível de reservatório) para um backend central. O backend precisa lidar com alto volume de requisições simultâneas sem perder dados.
+---
 
-A solução separa o recebimento da requisição HTTP do processamento dos dados: o endpoint apenas enfileira a mensagem no RabbitMQ e devolve `202 Accepted` imediatamente. Um worker separado consome a fila e persiste no banco de dados de forma assíncrona.
+## O que o sistema faz
 
-## Arquitetura
+Dispositivos embarcados (sensores de temperatura, umidade, vibração, etc.) enviam leituras para um endpoint HTTP. O backend **não processa nada na hora,** ele só recebe, coloca na fila e responde `202 Accepted`. Um worker separado consome essa fila e salva no banco.
 
-```
-Dispositivos IoT
-      │
-      │ POST /telemetria
-      ▼
-┌─────────────┐    publica     ┌─────────────┐    consome    ┌─────────────┐
-│  Go API     │ ──────────────▶│  RabbitMQ   │ ─────────────▶│  Go Worker  │
-│  (HTTP)     │                │  (fila)     │               │             │
-└─────────────┘                └─────────────┘               └──────┬──────┘
-                                                                     │ INSERT
-                                                                     ▼
-                                                              ┌─────────────┐
-                                                              │ PostgreSQL  │
-                                                              └─────────────┘
-```
-
-**Por que essa arquitetura?**
-- O endpoint retorna imediatamente sem esperar o banco — latência baixa mesmo sob carga
-- O worker processa no seu próprio ritmo — sem gargalo no path da requisição
-- Se o banco estiver lento, as mensagens ficam na fila sem derrubar a API
-
-## Tecnologias
-
-- **Go 1.22** — backend e worker
-- **net/http** — servidor HTTP sem framework externo
-- **RabbitMQ 3.13** — broker de mensagens
-- **PostgreSQL 16** — persistência
-- **Docker + Docker Compose** — infraestrutura
-- **k6** — teste de carga
-
-## Estrutura do projeto
+A lógica central é simples quando você para pra pensar assim:
 
 ```
-.
-├── cmd/
-│   ├── api/main.go        # entrypoint do servidor HTTP
-│   └── worker/main.go     # entrypoint do consumidor da fila
-├── internal/
-│   ├── handler/           # lógica do endpoint HTTP
-│   ├── model/             # structs de telemetria
-│   ├── queue/             # conexão e operações com RabbitMQ
-│   └── database/          # conexão com PostgreSQL
-├── db/
-│   └── init.sql           # schema do banco (roda na primeira subida)
-├── loadtest/
-│   └── telemetria-k6.js   # script de teste de carga
-├── Dockerfile.api
-├── Dockerfile.worker
-└── docker-compose.yml
+dispositivo → API (ingere) → RabbitMQ (segura) → Worker (processa) → PostgreSQL (persiste)
 ```
 
-## Como executar
+Parece óbvio escrito assim, mas entender **por que** separar em etapas, e não só fazer o INSERT direto no endpoint, foi o ponto principal de aprendizado da atividade.
 
-**Requisitos:** Docker e Docker Compose instalados.
+## Como subir o projeto
+
+**Pré-requisito:** Docker instalado.
 
 ```bash
-# Sobe todos os serviços (postgres, rabbitmq, api, worker)
+# Clona e entra na pasta
+git clone <seu-repo>
+cd iot-sensor-go
+
+# Sobe tudo
 docker compose up --build
-
-# Para rodar em background
-docker compose up --build -d
-
-# Ver os logs
-docker compose logs -f api
-docker compose logs -f worker
 ```
 
-Os serviços ficam disponíveis em:
+Quando aparecer isso nos logs, está pronto:
+
+```
+telemetria_api    | [api] servidor ouvindo na porta 8080
+telemetria_worker | [worker] aguardando mensagens na fila...
+```
+
+### Serviços disponíveis
 
 | Serviço | Endereço |
 |---|---|
 | API HTTP | http://localhost:8080 |
 | Health check | http://localhost:8080/health |
 | RabbitMQ (painel) | http://localhost:15672 |
-| PostgreSQL | localhost:5432 |
+| PostgreSQL | http://localhost:5432 |
 
 **Credenciais RabbitMQ:** `admin / admin`
 **Credenciais PostgreSQL:** `postgres / postgres`, banco `telemetria_db`
 
-## Endpoint
+> **Nota:** se a porta `5672` já estiver em uso por outro container, o Docker vai reclamar. Rode `docker stop $(docker ps -q)` antes de subir.
 
-### POST /telemetria
+---
 
-Recebe uma leitura de sensor e enfileira para processamento assíncrono.
-
-**Payload:**
-
-```json
-{
-  "id_dispositivo": 42,
-  "timestamp": "2025-03-22T10:30:00Z",
-  "tipo_sensor": "temperatura",
-  "natureza_leitura": "analogica",
-  "valor_coletado": "24.7"
-}
-```
-
-Campos de `natureza_leitura`: `"discreta"` (ligado/desligado, presença/ausência) ou `"analogica"` (valores contínuos).
-
-**Resposta (202 Accepted):**
-
-```json
-{
-  "mensagem": "Telemetria do sensor recebida e enfileirada para processamento",
-  "job_id": "550e8400-e29b-41d4-a716-446655440000"
-}
-```
-
-**Teste rápido com curl:**
+## Testando manualmente
 
 ```bash
 curl -X POST http://localhost:8080/telemetria \
@@ -131,46 +67,69 @@ curl -X POST http://localhost:8080/telemetria \
   }'
 ```
 
-## Teste de carga com k6
+Resposta esperada:
 
-**Instalar k6:** https://k6.io/docs/get-started/installation/
+```json
+{
+  "mensagem": "Telemetria do sensor recebida e enfileirada para processamento",
+  "job_id": "2a6abc6e-e581-4992-9bfd-5fc58d501557"
+}
+```
+
+Nos logs do Docker você vai ver o `[handler]` publicando e, milissegundos depois, o `[worker]` consumindo e salvando. É satisfatório ver isso acontecendo em tempo real.
+
+---
+
+## Rodando o teste de carga
 
 ```bash
-# Rodar o teste
+# Instalar o k6 (Mac)
+brew install k6
+
+# Rodar o cenário
 k6 run loadtest/telemetria-k6.js
-
-# Exportar resultado em JSON
-k6 run loadtest/telemetria-k6.js --summary-export=loadtest/resultado-k6.json
 ```
 
-O cenário simula uma frota de até 300 dispositivos simultâneos enviando telemetria:
+O script sobe até 300 dispositivos virtuais simultâneos em rampa. Dura ~3 minutos. Os resultados e a análise estão no [relatório final](./relatorio-final.md).
 
-| Fase | Duração | VUs |
-|---|---|---|
-| Aquecimento | 30s | 0 → 50 |
-| Carga moderada | 1m | 50 → 100 |
-| Estresse | 1m | 100 → 300 |
-| Resfriamento | 30s | 300 → 0 |
+---
 
-**Thresholds definidos:**
-- Taxa de erro HTTP < 1%
-- p(95) de latência < 2000ms
-- Taxa de checks > 99%
+## Estrutura do projeto
 
-## Modelo de dados
-
-```sql
-CREATE TABLE telemetria_sensores (
-    id                    SERIAL PRIMARY KEY,
-    job_id                UUID NOT NULL UNIQUE,
-    id_dispositivo        INTEGER NOT NULL,
-    timestamp_dispositivo TIMESTAMPTZ NOT NULL,
-    tipo_sensor           VARCHAR(100) NOT NULL,
-    natureza_leitura      VARCHAR(20) NOT NULL CHECK (natureza_leitura IN ('discreta', 'analogica')),
-    valor_coletado        TEXT NOT NULL,
-    hora_coleta           TIMESTAMPTZ NOT NULL,
-    criado_em             TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+```
+.
+├── cmd/
+│   ├── api/main.go          # servidor HTTP
+│   └── worker/main.go       # consumidor da fila
+├── internal/
+│   ├── handler/             # lógica do POST /telemetria
+│   ├── model/               # structs compartilhadas
+│   ├── queue/               # conexão com RabbitMQ
+│   └── database/            # conexão com PostgreSQL
+├── db/
+│   └── init.sql             # cria a tabela na primeira subida
+├── loadtest/
+│   └── telemetria-k6.js     # teste de carga
+├── Dockerfile.api
+├── Dockerfile.worker
+├── docker-compose.yml
+└── README.md
 ```
 
-`valor_coletado` é armazenado como `TEXT` para suportar tanto leituras discretas (`"0"`, `"1"`) quanto analógicas (`"24.7"`, `"1013.25"`) sem forçar conversão de tipo no backend.
+---
+
+## O processo de construção
+
+Essa atividade foi feita com auxílio do Claude para compreender alguns conceitos que, sem uma explicação prática, seriam difíceis de assimilar só lendo documentação.
+
+Os principais pontos que ficaram mais claros durante o processo:
+
+**Desacoplamento via fila** — entender por que não fazer o INSERT direto no endpoint foi o maior desbloqueio. A resposta é: se o banco travar, o endpoint não trava junto. A fila absorve o pico e o worker processa no ritmo dele.
+
+**Goroutines no worker** — o worker Go processa cada mensagem em uma goroutine separada, o que permite consumir várias mensagens em paralelo sem bloquear o loop principal. Isso é bem diferente de como callbacks funcionam em JavaScript.
+
+**Ack manual no RabbitMQ** — a mensagem só sai da fila depois que o worker confirma o processamento. Se o INSERT falhar, a mensagem volta pra fila automaticamente. Esse mecanismo foi um dos mais importantes de entender.
+
+**Build em dois estágios no Docker** — o Dockerfile compila o binário Go em uma imagem grande (com o compilador) e copia só o executável para uma imagem Alpine mínima. A imagem final fica com ~10MB em vez de ~300MB.
+
+Para os detalhes completos sobre resultado dos testes e análise de desempenho, acesse o [relatório final](./relatorio-final.md).
