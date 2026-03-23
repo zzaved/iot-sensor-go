@@ -1,0 +1,30 @@
+# --- Stage 1: build ---
+# Usamos a imagem oficial do Go para compilar o binário
+FROM golang:1.22-alpine AS builder
+
+WORKDIR /app
+
+# Copia todo o código fonte
+COPY . .
+
+# go mod tidy resolve as dependências e gera o go.sum automaticamente
+# Elimina a necessidade de commitar o go.sum no repositório
+RUN go mod tidy
+
+# Compila o binário da API
+# CGO_ENABLED=0 garante um binário estático que roda em qualquer Linux
+# GOOS=linux garante compatibilidade mesmo compilando em Mac/Windows
+RUN CGO_ENABLED=0 GOOS=linux go build -o /api ./cmd/api
+
+# --- Stage 2: imagem final ---
+# Imagem mínima sem o compilador Go — muito menor (de ~300MB para ~10MB)
+FROM alpine:3.19
+
+# Certificados TLS para conexões seguras futuras
+RUN apk --no-cache add ca-certificates
+
+COPY --from=builder /api /api
+
+EXPOSE 8080
+
+CMD ["/api"]
