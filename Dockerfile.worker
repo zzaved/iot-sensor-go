@@ -1,0 +1,22 @@
+# --- Stage 1: build ---
+FROM golang:1.22-alpine AS builder
+
+WORKDIR /app
+
+# Copia todo o código fonte
+COPY . .
+
+# go mod tidy resolve as dependências e gera o go.sum
+RUN go mod tidy
+
+# Compila o binário do worker — mesmo processo, entry point diferente
+RUN CGO_ENABLED=0 GOOS=linux go build -o /worker ./cmd/worker
+
+# --- Stage 2: imagem final ---
+FROM alpine:3.19
+
+RUN apk --no-cache add ca-certificates
+
+COPY --from=builder /worker /worker
+
+CMD ["/worker"]
